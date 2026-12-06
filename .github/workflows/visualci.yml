@@ -1,0 +1,84 @@
+name: VisualCI
+
+# Builds Payload, starts the `admin` test app on a production server inside the
+# pinned Playwright image (as the visual-regression job in main.yml does), takes a
+# screenshot of a set of admin screens and sends them to VisualCI, which shows
+# the screens a pull request changes for review.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visualci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  admin-screens:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Start services
+        uses: ./.github/actions/start-services
+        with:
+          database: mongodb
+
+      - name: Resolve pinned Playwright version
+        id: playwright-version
+        run: |
+          VERSION=$(node -p "require('./package.json').devDependencies['@playwright/test']" | sed -E 's/^[\^~]//')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Start the Playwright container
+        env:
+          PLAYWRIGHT_VERSION: ${{ steps.playwright-version.outputs.version }}
+        run: |
+          docker run -d --rm \
+            --name visualci \
+            --network host \
+            --ipc=host \
+            -v "$PWD":/repo \
+            -w /repo \
+            -e CI=true \
+            -e PAYLOAD_DATABASE=mongodb \
+            -e NEXT_TELEMETRY_DISABLED=1 \
+            -e VISUALCI_OUT=/repo/visualci-out \
+            "mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble" \
+            sleep infinity
+
+      - name: Install dependencies
+        run: |
+          docker exec visualci bash -lc "
+            apt-get update -qq -o Acquire::Retries=5 &&
+            apt-get install -y -qq -o Acquire::Retries=5 build-essential python3 > /dev/null &&
+            npm install -g pnpm@\$(grep '^pnpm ' .tool-versions | awk '{print \$2}') &&
+            pnpm config set store-dir /repo/.pnpm-store --location=user &&
+            pnpm install --frozen-lockfile
+          "
+
+      - name: Build packages
+        run: docker exec visualci bash -lc "pnpm run build:all"
+
+      - name: Prepare test environment
+        run: docker exec visualci bash -lc "pnpm prepare-run-test-against-prod:ci"
+
+      - name: Screenshot the admin screens
+        run: docker exec visualci bash -lc "pnpm test:e2e:prod:server:run admin__e2e__visualci"
+
+      - name: Stop the container
+        if: always()
+        run: docker stop visualci
+
+      - uses: DocSpring/visualci/clients/github-action@v0.2.33
+        if: ${{ !cancelled() }}
+        with:
+          token: ${{ secrets.VISUALCI_TOKEN }}
+          upload: visualci-out
